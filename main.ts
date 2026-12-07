@@ -248,6 +248,8 @@ let TWIST_D: Int8Array;
 let FLIP_D: Int8Array;
 let SLICE_D: Int8Array;
 let TF_D: Int8Array; // joint (twist, flip) distances: index twist*2048+flip
+let TS_D: Int8Array; // joint (twist, slice) distances: index twist*495+slice
+let FS_D: Int8Array; // joint (flip, slice) distances: index flip*495+slice
 let CP_D: Int8Array;
 let EP_D: Int8Array;
 let SP_D: Int8Array;
@@ -402,6 +404,35 @@ function buildTables(): void {
       }
     }
   }
+  // Joint (twist, slice) and (flip, slice) tables: together with the
+  // (twist, flip) table they make h1 far tighter, so phase-1 IDA*
+  // enumerates many more prefixes within the same node budget.
+  const joint1 = (moveA: Int16Array, sizeA: number, startA: number, moveB: Int16Array, sizeB: number, startB: number): Int8Array => {
+    const N = sizeA * sizeB;
+    const dist = new Int8Array(N).fill(-1);
+    const queue = new Int32Array(N);
+    let head = 0;
+    let tail = 0;
+    const start = startA * sizeB + startB;
+    dist[start] = 0;
+    queue[tail++] = start;
+    while (head < tail) {
+      const cur = queue[head++];
+      const d = dist[cur];
+      const a = (cur / sizeB) | 0;
+      const b = cur % sizeB;
+      for (let m = 0; m < 18; m++) {
+        const nxt = moveA[a * 18 + m] * sizeB + moveB[b * 18 + m];
+        if (dist[nxt] < 0) {
+          dist[nxt] = d + 1;
+          queue[tail++] = nxt;
+        }
+      }
+    }
+    return dist;
+  };
+  TS_D = joint1(TWIST_MOVE, 2187, 0, SLICE_MOVE, 495, SLICE_SOLVED);
+  FS_D = joint1(FLIP_MOVE, 2048, 0, SLICE_MOVE, 495, SLICE_SOLVED);
   CP_D = bfs(40320, 0, slots10, CP_MOVE2, 10);
   EP_D = bfs(40320, 0, slots10, EP_MOVE2, 10);
   SP_D = bfs(24, 0, slots10, SP_MOVE2, 10);
@@ -437,14 +468,16 @@ function buildTables(): void {
 
 // ------------------------------------------------------------------ search
 // Deterministic node budgets (counts, never the clock).
-const P1_NODE_CAP = 4_000_000; // phase-1 enumeration, per depth limit
-const P1_MAX_SOLUTIONS = 500; // phase-1 candidates kept, per depth limit
-const P1_DEPTH = 12;
+const P1_NODE_CAP = 12_000_000; // phase-1 enumeration, per depth limit
+const P1_NODE_CAP_B = 12_000_000; // stage-B (one extra depth) enumeration
+const P1_MAX_SOLUTIONS_B = 5000; // stage-B candidates kept
+const P1_MAX_SOLUTIONS = 5000; // phase-1 candidates kept, per depth limit
+const P1_DEPTH = 13;
 const P2_NODE_CAP_EACH = 150_000; // one phase-2 attempt (one depth limit)
 const P2_CAND_CAP = 300_000; // iterative deepening for one candidate, all limits
-const P2_TOTAL_CAP = 12_000_000; // all phase-2 work, per cube
+const P2_TOTAL_CAP = 10_000_000; // all phase-2 work, per cube
 const P2_DEPTH_CAP = 15;
-const P2_MAX_ATTEMPTS = 250; // phase-2 candidates tried, per cube
+const P2_MAX_ATTEMPTS = 3000; // phase-2 candidates tried, per cube
 
 interface Phase1Solution {
   moves: number[];
@@ -456,9 +489,12 @@ let callCap = 0; // node ceiling for the search call now running
 let stopFlag = false;
 
 function h1(twist: number, flip: number, slice: number): number {
-  const a = TF_D[twist * 2048 + flip];
-  const b = SLICE_D[slice];
-  return a > b ? a : b;
+  let h = TF_D[twist * 2048 + flip];
+  const t = TS_D[twist * 495 + slice];
+  if (t > h) h = t;
+  const f = FS_D[flip * 495 + slice];
+  if (f > h) h = f;
+  return h;
 }
 function h2(cp: number, ep: number, sp: number): number {
   let h = CP_D[cp];
@@ -474,9 +510,13 @@ function h2(cp: number, ep: number, sp: number): number {
 // Preallocated per-depth cubie arrays for phase 1 (no allocation inside DFS).
 const CP_LV: number[][] = [];
 const EP_LV: number[][] = [];
+const ORD_KEY_LV: Int8Array[] = [];
+const ORD_IDX_LV: Int8Array[] = [];
 for (let d = 0; d <= 14; d++) {
   CP_LV.push(new Array<number>(8));
   EP_LV.push(new Array<number>(12));
+  ORD_KEY_LV.push(new Int8Array(18));
+  ORD_IDX_LV.push(new Int8Array(18));
 }
 
 // Phase-1 DFS: enumerate solutions of depth <= limit that reach H.
@@ -485,6 +525,7 @@ function dfs1(
   depth: number, limit: number,
   twist: number, flip: number, slice: number,
   prevFace: number, path: number[], out: Phase1Solution[],
+  maxSolutions = P1_MAX_SOLUTIONS,
 ): void {
   if (stopFlag) return;
   if (++nodesUsed > callCap) { stopFlag = true; return; }
@@ -500,7 +541,7 @@ function dfs1(
       moves: path.slice(),
       cp: permToIndex(cpArr), ep: permToIndex(udEdges), sp: permToIndex(slEdges),
     });
-    if (out.length >= P1_MAX_SOLUTIONS) stopFlag = true;
+    if (out.length >= maxSolutions) stopFlag = true;
     return;
   }
   if (depth === limit) return;
@@ -508,17 +549,37 @@ function dfs1(
   const epCur = EP_LV[depth];
   const cpNxt = CP_LV[depth + 1];
   const epNxt = EP_LV[depth + 1];
+  // Order moves by child h1 (keys computed once, insertion sort on
+  // per-depth scratch: no allocation inside the DFS).
+  const okey = ORD_KEY_LV[depth];
+  const oidx = ORD_IDX_LV[depth];
+  let on = 0;
   for (let m = 0; m < 18; m++) {
     const f = faceOf(m);
     if (f === prevFace) continue;
     if (prevFace >= 0 && f === OPP[prevFace]) continue;
+    okey[on] = h1(TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m]);
+    oidx[on] = m;
+    on++;
+  }
+  for (let i = 1; i < on; i++) {
+    const k = okey[i];
+    const mv = oidx[i];
+    let j = i - 1;
+    while (j >= 0 && okey[j] > k) { okey[j + 1] = okey[j]; oidx[j + 1] = oidx[j]; j--; }
+    okey[j + 1] = k;
+    oidx[j + 1] = mv;
+  }
+  for (let oi = 0; oi < on; oi++) {
+    const m = oidx[oi];
+    const f = faceOf(m);
     for (let to = 0; to < 8; to++) cpNxt[to] = cpCur[MOVE_CP[m][to]];
     for (let to = 0; to < 12; to++) epNxt[to] = epCur[MOVE_EP[m][to]];
     path.push(m);
     dfs1(
       depth + 1, limit,
       TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m],
-      f, path, out,
+      f, path, out, maxSolutions,
     );
     path.pop();
     if (stopFlag) return;
@@ -602,15 +663,13 @@ function solveCube(cube: Cubie): number[] {
   for (let i = 0; i < 8; i++) CP_LV[0][i] = cube.cp[i];
   for (let i = 0; i < 12; i++) EP_LV[0][i] = cube.ep[i];
 
-  // Phase 1: iterative deepening from the heuristic lower bound. The
-  // first depth with solutions is the minimal phase-1 depth; collect
-  // candidates there and two depths deeper — a longer prefix often
-  // finishes much shorter in phase 2, and the total is what matters.
   nodesUsed = 0;
   const cands: Phase1Solution[] = [];
   const seen = new Set<string>();
   const h0 = h1(twist0, flip0, slice0);
   let firstDepth = -1;
+  // Stage A: enumerate phase-1 solutions at the minimal depth and two
+  // deeper — a longer prefix often finishes much shorter in phase 2.
   for (let L = h0; L <= P1_DEPTH; L++) {
     callCap = nodesUsed + P1_NODE_CAP;
     stopFlag = false;
@@ -624,41 +683,60 @@ function solveCube(cube: Cubie): number[] {
     if (cands.length > before && firstDepth < 0) firstDepth = L;
     if (firstDepth >= 0 && L >= firstDepth + 2) break;
   }
-  // Most promising first: the lower bound on the total, d1 + h2.
-  cands.sort((a, b) =>
-    (a.moves.length + h2(a.cp, a.ep, a.sp)) - (b.moves.length + h2(b.cp, b.ep, b.sp)));
 
   let best: number[] | null = null;
   let bestLen = 30; // first solution found sets the bar; then only better
-  const p2Start = nodesUsed;
+  let p2Start = nodesUsed; // phase-2 node accounting starts here
   const budgetLeft = (): number => P2_TOTAL_CAP - (nodesUsed - p2Start);
 
-  // Every candidate gets iterative deepening (shortest phase 2 first),
-  // most promising first. Once the bar is set, a candidate is only
-  // searched up to the depth that could still beat it, and the sort
-  // lets the loop stop when no later candidate can.
-  let attempts = 0;
-  for (const cand of cands) {
-    if (attempts >= P2_MAX_ATTEMPTS || budgetLeft() <= 0) break;
-    // Lower bound on this candidate's total; the sort makes the rest no
-    // better once this one cannot beat the best. (A boundary merge can
-    // save one move, so d1 + h2 == bestLen can still win.)
-    if (cand.moves.length + h2(cand.cp, cand.ep, cand.sp) > bestLen) break;
-    // Allow d2 up to bestLen - d1: with a boundary merge (phase 1's last
-    // move and phase 2's first move on the same face) that still totals
-    // under bestLen; simplify() below does the merging.
-    const limit2 = Math.min(bestLen - cand.moves.length, P2_DEPTH_CAP);
-    if (limit2 < h2(cand.cp, cand.ep, cand.sp)) continue;
-    attempts++;
-    const s2 = solvePhase2(cand, limit2, budgetLeft);
-    if (s2) {
-      const total = simplify(cand.moves.concat(s2));
-      if (total.length < bestLen) {
-        best = total;
-        bestLen = total.length;
-        if (bestLen <= 17) break; // near par already; keep the rest
+  // Try a candidate list in the phase-2 loop (most promising first:
+  // the lower bound on the total, d1 + h2). Returns the new best.
+  const tryCandidates = (list: Phase1Solution[]): void => {
+    list.sort((a, b) =>
+      (a.moves.length + h2(a.cp, a.ep, a.sp)) - (b.moves.length + h2(b.cp, b.ep, b.sp)));
+    let attempts = 0;
+    for (const cand of list) {
+      if (attempts >= P2_MAX_ATTEMPTS || budgetLeft() <= 0) break;
+      // Lower bound on this candidate's total; the sort makes the rest
+      // no better once this one cannot beat the best. (A boundary merge
+      // can save one move, so d1 + h2 == bestLen can still win.)
+      if (cand.moves.length + h2(cand.cp, cand.ep, cand.sp) > bestLen) break;
+      // Allow d2 up to bestLen - d1: with a boundary merge (phase 1's
+      // last move and phase 2's first move on the same face) that still
+      // totals under bestLen; simplify() below does the merging.
+      const limit2 = Math.min(bestLen - cand.moves.length, P2_DEPTH_CAP);
+      if (limit2 < h2(cand.cp, cand.ep, cand.sp)) continue;
+      attempts++;
+      const s2 = solvePhase2(cand, limit2, budgetLeft);
+      if (s2) {
+        const total = simplify(cand.moves.concat(s2));
+        if (total.length < bestLen) {
+          best = total;
+          bestLen = total.length;
+          if (bestLen <= 17) break; // near par already; keep the rest
+        }
       }
     }
+  };
+  tryCandidates(cands);
+
+  // Stage B: only when stage A did not already reach a short total.
+  // One more phase-1 depth often hides a much shorter finish (e.g. a
+  // 13-move prefix with a 7-move phase 2); the enumeration is the
+  // expensive part, so it is skipped for cubes already at 20 or under.
+  if (best && bestLen >= 21 && firstDepth + 3 <= P1_DEPTH) {
+    const enumStart = nodesUsed;
+    callCap = nodesUsed + P1_NODE_CAP_B;
+    stopFlag = false;
+    const found: Phase1Solution[] = [];
+    dfs1(0, firstDepth + 3, twist0, flip0, slice0, -1, [], found, P1_MAX_SOLUTIONS_B);
+    const extra: Phase1Solution[] = [];
+    for (const c of found) {
+      const k = c.moves.join(',');
+      if (!seen.has(k)) { seen.add(k); extra.push(c); }
+    }
+    p2Start += nodesUsed - enumStart; // stage-B enumeration is not phase-2 work
+    if (extra.length > 0) tryCandidates(extra);
   }
   if (best) return best;
 

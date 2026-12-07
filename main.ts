@@ -469,8 +469,8 @@ function buildTables(): void {
 // ------------------------------------------------------------------ search
 // Deterministic node budgets (counts, never the clock).
 const P1_NODE_CAP = 12_000_000; // phase-1 enumeration, per depth limit
-const P1_NODE_CAP_B = 12_000_000; // stage-B (one extra depth) enumeration
-const P1_MAX_SOLUTIONS_B = 5000; // stage-B candidates kept
+const P1_NODE_CAP_B = 10_000_000; // stage-B (one extra depth) enumeration
+const P1_MAX_SOLUTIONS_B = 3000; // stage-B candidates kept
 const P1_MAX_SOLUTIONS = 5000; // phase-1 candidates kept, per depth limit
 const P1_DEPTH = 13;
 const P2_NODE_CAP_EACH = 150_000; // one phase-2 attempt (one depth limit)
@@ -525,7 +525,6 @@ function dfs1(
   depth: number, limit: number,
   twist: number, flip: number, slice: number,
   prevFace: number, path: number[], out: Phase1Solution[],
-  maxLB = 30,
   maxSolutions = P1_MAX_SOLUTIONS,
 ): void {
   if (stopFlag) return;
@@ -538,13 +537,10 @@ function dfs1(
     for (let p = 0; p < 12; p++) if (epArr[p] < 8) udEdges.push(epArr[p]);
     const slEdges: number[] = [];
     for (let p = 8; p < 12; p++) slEdges.push(epArr[p] - 8);
-    const cpI = permToIndex(cpArr);
-    const epI = permToIndex(udEdges);
-    const spI = permToIndex(slEdges);
-    // Stage B only: keep prefixes that could still beat the current bar,
-    // so the enumeration budget fills with useful candidates.
-    if (depth + h2(cpI, epI, spI) > maxLB) return;
-    out.push({ moves: path.slice(), cp: cpI, ep: epI, sp: spI });
+    out.push({
+      moves: path.slice(),
+      cp: permToIndex(cpArr), ep: permToIndex(udEdges), sp: permToIndex(slEdges),
+    });
     if (out.length >= maxSolutions) stopFlag = true;
     return;
   }
@@ -583,7 +579,7 @@ function dfs1(
     dfs1(
       depth + 1, limit,
       TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m],
-      f, path, out, maxLB, maxSolutions,
+      f, path, out, maxSolutions,
     );
     path.pop();
     if (stopFlag) return;
@@ -727,13 +723,13 @@ function solveCube(cube: Cubie): number[] {
   // Stage B: only when stage A did not already reach a short total.
   // One more phase-1 depth often hides a much shorter finish (e.g. a
   // 13-move prefix with a 7-move phase 2); the enumeration is the
-  // expensive part, so it is skipped for cubes already at 20 or under.
+  // expensive part, so it is skipped for cubes already at 19 or under.
   if (best && bestLen >= 21 && firstDepth + 3 <= P1_DEPTH) {
     const enumStart = nodesUsed;
     callCap = nodesUsed + P1_NODE_CAP_B;
     stopFlag = false;
     const found: Phase1Solution[] = [];
-    dfs1(0, firstDepth + 3, twist0, flip0, slice0, -1, [], found, bestLen - 1, P1_MAX_SOLUTIONS_B);
+    dfs1(0, firstDepth + 3, twist0, flip0, slice0, -1, [], found, P1_MAX_SOLUTIONS_B);
     const extra: Phase1Solution[] = [];
     for (const c of found) {
       const k = c.moves.join(',');

@@ -23,6 +23,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // ---------------------------------------------------------------- faces
 const FACES = 'URFDLB';
@@ -99,6 +100,106 @@ for (let f = 0; f < 6; f++) {
     MOVE_EP.push(ep.slice());
     MOVE_EO.push(eo.slice());
   }
+}
+
+
+// ------------------------------------------------------- whole-cube rotations
+// A rotation is a face permutation sigma (old face -> new face) that is a
+// proper rotation of the cube. As an operator on cubie states it permutes
+// positions (a corner/edge moves to the position whose faces are the
+// sigma-images of its own faces) and adds a constant orientation delta
+// per position (twist for corners, flip for edges). Conjugating a scramble
+// S by a rotation R (S' = R S R^-1) re-expresses the same physical cube
+// with a different face as "up", so the unchanged two-phase tables solve
+// it with a different middle-slice axis; mapping each move of the solution
+// back through the inverse face permutation solves the original cube.
+const SIGMA_Z = [1, 3, 2, 4, 0, 5]; // U->R, R->D, D->L, L->U (about F/B)
+const SIGMA_X = [2, 1, 3, 5, 4, 0]; // U->F, F->D, D->B, B->U (about R/L)
+const INV_SIGMA_Z = [4, 0, 2, 1, 3, 5];
+const INV_SIGMA_X = [5, 1, 0, 2, 4, 3];
+
+interface RotOp { cp: number[]; co: number[]; ep: number[]; eo: number[]; }
+
+function buildRotation(sigma: number[]): RotOp {
+  const cp = new Array<number>(8);
+  const co = new Array<number>(8);
+  const ep = new Array<number>(12);
+  const eo = new Array<number>(12);
+  const cFaces = CORNER_FACELET.map((fl) => fl.map((idx) => (idx / 9) | 0));
+  const eFaces = EDGE_FACELET.map((fl) => fl.map((idx) => (idx / 9) | 0));
+  const key = (fs: number[]): string => fs.slice().sort((a, b) => a - b).join(',');
+  for (let i = 0; i < 8; i++) {
+    const destFaces = cFaces[i].map((f) => sigma[f]);
+    const k = key(destFaces);
+    let dest = -1;
+    for (let j = 0; j < 8; j++) if (key(cFaces[j]) === k) { dest = j; break; }
+    if (dest < 0) throw new Error('rotation: no corner destination');
+    cp[dest] = i;
+    // Twist delta: the U/D sticker sitting in slot 0 of the source ends
+    // up in this slot of the destination.
+    co[dest] = cFaces[dest].indexOf(sigma[cFaces[i][0]]);
+  }
+  for (let i = 0; i < 12; i++) {
+    const destFaces = eFaces[i].map((f) => sigma[f]);
+    const k = key(destFaces);
+    let dest = -1;
+    for (let j = 0; j < 12; j++) if (key(eFaces[j]) === k) { dest = j; break; }
+    if (dest < 0) throw new Error('rotation: no edge destination');
+    ep[dest] = i;
+    // Flip delta: the primary-colour sticker sitting in slot 0 of the
+    // source ends up in slot 0 of the destination iff its face maps there.
+    eo[dest] = eFaces[dest][0] === sigma[eFaces[i][0]] ? 0 : 1;
+  }
+  return { cp, co, ep, eo };
+}
+
+let ROT_Z: RotOp;
+let ROT_X: RotOp;
+let ROT_Z_INV: RotOp;
+let ROT_X_INV: RotOp;
+
+function buildRotations(): void {
+  ROT_Z = buildRotation(SIGMA_Z);
+  ROT_X = buildRotation(SIGMA_X);
+  ROT_Z_INV = buildRotation(INV_SIGMA_Z);
+  ROT_X_INV = buildRotation(INV_SIGMA_X);
+}
+
+// Apply an operator P (a move or a rotation) to a cubie state X:
+// new[to] = X[P[to]] with P's orientation delta added.
+function applyOp(P: RotOp, X: Cubie): Cubie {
+  const cp = new Array<number>(8);
+  const co = new Array<number>(8);
+  const ep = new Array<number>(12);
+  const eo = new Array<number>(12);
+  for (let to = 0; to < 8; to++) {
+    cp[to] = X.cp[P.cp[to]];
+    co[to] = (X.co[P.cp[to]] + P.co[to]) % 3;
+  }
+  for (let to = 0; to < 12; to++) {
+    ep[to] = X.ep[P.ep[to]];
+    eo[to] = (X.eo[P.ep[to]] + P.eo[to]) % 2;
+  }
+  return { cp, co, ep, eo };
+}
+
+const IDENTITY_CUBIE: Cubie = {
+  cp: [0, 1, 2, 3, 4, 5, 6, 7],
+  co: [0, 0, 0, 0, 0, 0, 0, 0],
+  ep: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+};
+
+// Conjugate a scramble by a rotation: S' = R S R^-1, computed as apply R,
+// then S, then R^-1 (see applyOp's composition order).
+function conjugateCube(S: Cubie, R: RotOp, Rinv: RotOp): Cubie {
+  return applyOp(Rinv, applyOp(S, applyOp(R, IDENTITY_CUBIE)));
+}
+
+// Map a move list from the rotated frame back to the original frame:
+// same powers, faces through the inverse face permutation.
+function mapMovesBack(moves: number[], invSigma: number[]): number[] {
+  return moves.map((m) => invSigma[faceOf(m)] * 3 + (m % 3));
 }
 
 // ------------------------------------------------------- facelet parsing
@@ -464,6 +565,7 @@ function buildTables(): void {
   };
   CP_SP_D = joint2(CP_MOVE2, SP_MOVE2);
   EP_SP_D = joint2(EP_MOVE2, SP_MOVE2);
+  buildRotations();
 }
 
 // ------------------------------------------------------------------ search
@@ -478,6 +580,23 @@ const P2_CAND_CAP = 300_000; // iterative deepening for one candidate, all limit
 const P2_TOTAL_CAP = 10_000_000; // all phase-2 work, per cube
 const P2_DEPTH_CAP = 15;
 const P2_MAX_ATTEMPTS = 3000; // phase-2 candidates tried, per cube
+
+// Probe budget (Rank 4, adapted — see V3-NOTES.md): the U/D axis runs
+// with v2's exact per-cube caps (measurements showed that constraining it
+// with a shared pool loses stage-B wins and can starve a cube entirely),
+// so the shared pool applies to the two probe axes only. All budgets are
+// node counts — never the clock — so two runs stay byte-identical. Cubes
+// whose probes finish cheap leave the rest of the probe pool to later cubes.
+const PROBE_NODE_CAP = 1_000_000; // max nodes one probe axis may spend
+const PROBE_POOL_TOTAL = 20_000_000; // probe nodes for the whole set
+let probePoolLeft = PROBE_POOL_TOTAL;
+// Canonical opposite-face ordering (Rank 5): when true, allow U D but
+// forbid D U (and R L / F B likewise); when false, keep the v2 rule that
+// skips opposite-face moves in both directions. Measured on practice:
+// canonical WINS on the big-budget U/D axis (+3 cubes: i003, i005, i009,
+// each -1 move) but LOSES on the capped probes (bigger tree, i006's 19
+// disappears), so the two searches use different settings — see solveCube.
+let canonicalNow = false;
 
 interface Phase1Solution {
   moves: number[];
@@ -557,7 +676,7 @@ function dfs1(
   for (let m = 0; m < 18; m++) {
     const f = faceOf(m);
     if (f === prevFace) continue;
-    if (prevFace >= 0 && f === OPP[prevFace]) continue;
+    if (prevFace >= 0 && f === OPP[prevFace] && (!canonicalNow || prevFace >= 3)) continue;
     okey[on] = h1(TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m]);
     oidx[on] = m;
     on++;
@@ -601,7 +720,7 @@ function dfs2(
   for (let s = 0; s < 10; s++) {
     const f = P2_FACE[s];
     if (f === prevFace) continue;
-    if (prevFace >= 0 && f === OPP[prevFace]) continue;
+    if (prevFace >= 0 && f === OPP[prevFace] && (!canonicalNow || prevFace >= 3)) continue;
     path.push(s);
     if (dfs2(
       depth + 1, limit,
@@ -656,14 +775,23 @@ function simplify(moves: number[]): number[] {
   return res;
 }
 
-function solveCube(cube: Cubie): number[] {
+// One axis of the two-phase search (v2's solveCube, refactored): the whole
+// search for this axis must fit inside axisEnd (absolute node count).
+// Returns the simplified solution in this axis' frame, or null.
+// beatLen: only totals strictly shorter than this are accepted (probes
+// pass the incumbent best length, so they prune hard and skip stage B).
+// p1Frac: fraction of this axis' node budget the phase-1 enumeration may
+// use; the rest is reserved for phase 2.
+function solveAxis(cube: Cubie, axisEnd: number, beatLen = 30, p1Frac = 1, extraDepths = 2, canonical = false): number[] | null {
+  canonicalNow = canonical;
   const twist0 = twistOf(cube.co);
   const flip0 = flipOf(cube.eo);
   const slice0 = sliceToIndex(cube.ep);
   for (let i = 0; i < 8; i++) CP_LV[0][i] = cube.cp[i];
   for (let i = 0; i < 12; i++) EP_LV[0][i] = cube.ep[i];
 
-  nodesUsed = 0;
+  const axisStart = nodesUsed;
+  const p1End = axisStart + Math.floor((axisEnd - axisStart) * p1Frac);
   const cands: Phase1Solution[] = [];
   const seen = new Set<string>();
   const h0 = h1(twist0, flip0, slice0);
@@ -671,7 +799,8 @@ function solveCube(cube: Cubie): number[] {
   // Stage A: enumerate phase-1 solutions at the minimal depth and two
   // deeper — a longer prefix often finishes much shorter in phase 2.
   for (let L = h0; L <= P1_DEPTH; L++) {
-    callCap = nodesUsed + P1_NODE_CAP;
+    if (nodesUsed >= p1End) break;
+    callCap = Math.min(nodesUsed + P1_NODE_CAP, axisEnd);
     stopFlag = false;
     const found: Phase1Solution[] = [];
     dfs1(0, L, twist0, flip0, slice0, -1, [], found);
@@ -681,13 +810,13 @@ function solveCube(cube: Cubie): number[] {
       if (!seen.has(k)) { seen.add(k); cands.push(c); }
     }
     if (cands.length > before && firstDepth < 0) firstDepth = L;
-    if (firstDepth >= 0 && L >= firstDepth + 2) break;
+    if (firstDepth >= 0 && L >= firstDepth + extraDepths) break;
   }
 
   let best: number[] | null = null;
-  let bestLen = 30; // first solution found sets the bar; then only better
+  let bestLen = beatLen; // first solution found sets the bar; then only better
   let p2Start = nodesUsed; // phase-2 node accounting starts here
-  const budgetLeft = (): number => P2_TOTAL_CAP - (nodesUsed - p2Start);
+  const budgetLeft = (): number => Math.min(P2_TOTAL_CAP - (nodesUsed - p2Start), axisEnd - nodesUsed);
 
   // Try a candidate list in the phase-2 loop (most promising first:
   // the lower bound on the total, d1 + h2). Returns the new best.
@@ -724,9 +853,9 @@ function solveCube(cube: Cubie): number[] {
   // One more phase-1 depth often hides a much shorter finish (e.g. a
   // 13-move prefix with a 7-move phase 2); the enumeration is the
   // expensive part, so it is skipped for cubes already at 19 or under.
-  if (best && bestLen >= 21 && firstDepth + 3 <= P1_DEPTH) {
+  if (best && bestLen >= 21 && firstDepth + 3 <= P1_DEPTH && nodesUsed < axisEnd) {
     const enumStart = nodesUsed;
-    callCap = nodesUsed + P1_NODE_CAP_B;
+    callCap = Math.min(nodesUsed + P1_NODE_CAP_B, axisEnd);
     stopFlag = false;
     const found: Phase1Solution[] = [];
     dfs1(0, firstDepth + 3, twist0, flip0, slice0, -1, [], found, P1_MAX_SOLUTIONS_B);
@@ -740,19 +869,73 @@ function solveCube(cube: Cubie): number[] {
   }
   if (best) return best;
 
-  // Fallback (should not happen): a deeper phase-1 + phase-2 search.
-  nodesUsed = 0;
-  callCap = P1_NODE_CAP;
-  stopFlag = false;
-  const cands2: Phase1Solution[] = [];
-  dfs1(0, 13, twist0, flip0, slice0, -1, [], cands2);
-  const p2Start2 = nodesUsed;
-  const budgetLeft2 = (): number => P2_TOTAL_CAP - (nodesUsed - p2Start2);
-  for (const cand of cands2) {
-    if (budgetLeft2() <= 0) break;
-    const s2 = solvePhase2(cand, P2_DEPTH_CAP, budgetLeft2);
-    if (s2) return simplify(cand.moves.concat(s2));
+  // Fallback (should not happen): a deeper phase-1 + phase-2 search,
+  // bounded by the same axis budget — never by resetting the counter.
+  if (nodesUsed < axisEnd) {
+    callCap = Math.min(nodesUsed + P1_NODE_CAP, axisEnd);
+    stopFlag = false;
+    const cands2: Phase1Solution[] = [];
+    dfs1(0, 13, twist0, flip0, slice0, -1, [], cands2);
+    const p2Start2 = nodesUsed;
+    const budgetLeft2 = (): number => Math.min(P2_TOTAL_CAP - (nodesUsed - p2Start2), axisEnd - nodesUsed);
+    for (const cand of cands2) {
+      if (budgetLeft2() <= 0) break;
+      const s2 = solvePhase2(cand, P2_DEPTH_CAP, budgetLeft2);
+      if (s2) {
+        // Respect beatLen: a probe must only return a solution that
+        // actually beats the incumbent (otherwise it burns the probe
+        // budget on a useless long solution).
+        const t = simplify(cand.moves.concat(s2));
+        if (t.length < bestLen) return t;
+      }
+    }
   }
+  return null;
+}
+
+// Solve one cube on three middle-slice axes (U/D, then R/L, then F/B),
+// sharing this cube's node budget in equal thirds (leftover from an
+// early axis flows to the later ones). Moves are mapped back to the
+// original frame; the shortest across axes wins.
+// Multi-axis solve: axis 0 (U/D) runs with v2's exact caps and structure
+// (axisEnd = Infinity, so its relative node caps behave exactly as in v2
+// — the probe axes can only improve on it, never worsen it). Axes 1 and 2
+// (R/L, F/B) are probes: they run only while the global probe pool lasts,
+// each capped at PROBE_NODE_CAP nodes, and only accept a solution strictly
+// shorter than the incumbent best.
+const PROBE_P1_FRAC = 0.6;
+
+function solveCube(cube: Cubie): number[] {
+  let best: number[] | null = null;
+  let bestLen = 30;
+  // Axis 0: the v2 axis, unbounded by any pool (its own caps bound it).
+  // Axis 0 uses canonical opposite-face ordering (measured win);
+  // the probes keep v2's tighter pruning (measured win there).
+  const found0 = solveAxis(cube, Infinity, 30, 1, 2, true);
+  if (found0) { best = found0; bestLen = found0.length; }
+  // Probe axes, cheapest-first order is irrelevant (both are capped).
+  for (let a = 1; a <= 2; a++) {
+    if (bestLen <= 16) break; // at/below par territory; keep the pool
+    if (probePoolLeft <= 0) break;
+    const cap = Math.min(PROBE_NODE_CAP, probePoolLeft);
+    const before = nodesUsed;
+    let axisCube: Cubie;
+    if (a === 1) axisCube = conjugateCube(cube, ROT_Z_INV, ROT_Z);
+    else axisCube = conjugateCube(cube, ROT_X_INV, ROT_X);
+    // NOTE (verified by unit test, /tmp/rc-test/test-rot.mjs): the
+    // conjugation that re-expresses the cube on another axis is
+    // conjugateCube(cube, ROT_*_INV, ROT_*) — apply the inverse rotation
+    // first, then the scramble, then the rotation — with moves mapped
+    // back through the inverse face permutation.
+    const found = solveAxis(axisCube, nodesUsed + cap, bestLen, PROBE_P1_FRAC, 2, false);
+    probePoolLeft -= nodesUsed - before;
+    if (found) {
+      const mapped = a === 1 ? mapMovesBack(found, INV_SIGMA_Z)
+        : mapMovesBack(found, INV_SIGMA_X);
+      if (mapped.length < bestLen) { best = mapped; bestLen = mapped.length; }
+    }
+  }
+  if (best) return best;
   throw new Error('no solution found');
 }
 
@@ -761,10 +944,24 @@ buildTables();
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
-  const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-  if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(cube);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
+if (isMain) {
+  const ids = readdirSync(I).sort();
+  for (let idx = 0; idx < ids.length; idx++) {
+    const id = ids[idx];
+    const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
+    if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
+    const moves = solveCube(cube);
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  }
 }
+
+export const getNodesUsed = (): number => nodesUsed;
+export const getH1 = (twist: number, flip: number, slice: number): number => h1(twist, flip, slice);
+export {
+  fromFacelets, buildTables, solveCube, solveAxis, conjugateCube, applyOp,
+  mapMovesBack, buildRotation, SIGMA_Z, SIGMA_X, INV_SIGMA_Z, INV_SIGMA_X,
+  MOVE_CP, MOVE_CO, MOVE_EP, MOVE_EO, CORNER_FACELET, EDGE_FACELET,
+  moveName, faceOf, FACES, twistOf, flipOf, sliceToIndex, IDENTITY_CUBIE,
+};

@@ -57,7 +57,7 @@ Solution lengths on the practice set: 20, 20, 21, 20, 20, 20, 20, 19,
 20, 18. Runtime ≈ 22 s of CPU for the whole set of 10 (limit 60 s),
 fully deterministic (verified byte-identical across repeated runs).
 On two freshly drawn sets (kit generator, new seeds) it scored
-667,855 and 664,797, beating the previous version's 660,103 and
+667,855 and 668,442, beating the previous version's 660,103 and
 616,617 on the same sets.
 
 ## Files

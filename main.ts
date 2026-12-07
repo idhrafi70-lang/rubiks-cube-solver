@@ -525,6 +525,7 @@ function dfs1(
   depth: number, limit: number,
   twist: number, flip: number, slice: number,
   prevFace: number, path: number[], out: Phase1Solution[],
+  maxLB = 30,
   maxSolutions = P1_MAX_SOLUTIONS,
 ): void {
   if (stopFlag) return;
@@ -537,10 +538,13 @@ function dfs1(
     for (let p = 0; p < 12; p++) if (epArr[p] < 8) udEdges.push(epArr[p]);
     const slEdges: number[] = [];
     for (let p = 8; p < 12; p++) slEdges.push(epArr[p] - 8);
-    out.push({
-      moves: path.slice(),
-      cp: permToIndex(cpArr), ep: permToIndex(udEdges), sp: permToIndex(slEdges),
-    });
+    const cpI = permToIndex(cpArr);
+    const epI = permToIndex(udEdges);
+    const spI = permToIndex(slEdges);
+    // Stage B only: keep prefixes that could still beat the current bar,
+    // so the enumeration budget fills with useful candidates.
+    if (depth + h2(cpI, epI, spI) > maxLB) return;
+    out.push({ moves: path.slice(), cp: cpI, ep: epI, sp: spI });
     if (out.length >= maxSolutions) stopFlag = true;
     return;
   }
@@ -579,7 +583,7 @@ function dfs1(
     dfs1(
       depth + 1, limit,
       TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m],
-      f, path, out, maxSolutions,
+      f, path, out, maxLB, maxSolutions,
     );
     path.pop();
     if (stopFlag) return;
@@ -729,7 +733,7 @@ function solveCube(cube: Cubie): number[] {
     callCap = nodesUsed + P1_NODE_CAP_B;
     stopFlag = false;
     const found: Phase1Solution[] = [];
-    dfs1(0, firstDepth + 3, twist0, flip0, slice0, -1, [], found, P1_MAX_SOLUTIONS_B);
+    dfs1(0, firstDepth + 3, twist0, flip0, slice0, -1, [], found, bestLen - 1, P1_MAX_SOLUTIONS_B);
     const extra: Phase1Solution[] = [];
     for (const c of found) {
       const k = c.moves.join(',');
